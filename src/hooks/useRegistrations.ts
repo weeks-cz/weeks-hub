@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import type { Registration } from '@/types/database';
-import { programName, programCapacity, locationName, KV_TURNUSY } from '@/lib/kvCamps';
+import { programName, programCapacity, locationName, TURNUSY_V_PRODEJI } from '@/lib/kvCamps';
 
 export interface TermGroup {
   termId: string;
@@ -18,7 +18,7 @@ export interface TermGroup {
   partialCount: number; // složená záloha, doplatek ještě čeká
 }
 
-function novaSkupina(termId: string, program: string, locationId: string, start: string, end: string): TermGroup {
+function novaSkupina(termId: string, program: string, locationId: string, start: string, end: string, capacity?: number): TermGroup {
   return {
     termId,
     program,
@@ -26,7 +26,7 @@ function novaSkupina(termId: string, program: string, locationId: string, start:
     locationName: locationName(locationId),
     termStart: start,
     termEnd: end,
-    capacity: programCapacity(program),
+    capacity: capacity ?? programCapacity(program),
     registrations: [],
     activeCount: 0,
     paidCount: 0,
@@ -37,8 +37,8 @@ function novaSkupina(termId: string, program: string, locationId: string, start:
 function groupByTerm(regs: Registration[]): TermGroup[] {
   const map = new Map<string, TermGroup>();
   // Turnusy v prodeji napřed, ať jsou vidět i bez jediné přihlášky.
-  for (const t of KV_TURNUSY) {
-    map.set(t.termId, novaSkupina(t.termId, t.program, t.locationId, t.start, t.end));
+  for (const t of TURNUSY_V_PRODEJI) {
+    map.set(t.termId, novaSkupina(t.termId, t.program, t.locationId, t.start, t.end, t.capacity));
   }
   for (const r of regs) {
     let g = map.get(r.term_id);

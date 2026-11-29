@@ -1,213 +1,131 @@
 import { NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
+import { createServiceClient } from '@/lib/supabase/service';
+import { TURNUSY_V_PRODEJI, programName, type TurnusVProdeji } from '@/lib/kvCamps';
+import type { CampProgram, CampStatus } from '@/types/database';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
+// Sekce Tábory čte tabulku `camps`. Dřív ji plnilo weeks.cz/api/camps, ten
+// zmizel 15. 9. 2026 s DDM érou a tlačítko končilo 404 — turnusy 2027 se do
+// `camps` nikdy nedostaly. Teď sync bere turnusy v prodeji (zrcadlo TURNUSY
+// z weeks_web v kvCamps.ts) a obsazenost počítá z `registrations` ve stejné
+// databázi. Turnus se páruje přes `web_source_id` = id turnusu.
 
-interface WebCamp {
-  id: string;
-  title: string;
-  campType: 'weekend' | 'oneday';
-  program: string;
-  startDate: string;
-  endDate: string;
-  location: string;
-  locationDetail: string;
-  capacity: number;
-  spotsLeft: number | null;
-  enrolledCount: number | null;
-  status: string;
-  registrationUrl: string | null;
-  price: number;
-  ddmId: string | null;
+// Barvy a štítky z CAMP_PROGRAM_CONFIG — nejbližší existující program.
+const PROGRAM_TABORA: Record<string, CampProgram> = {
+  '3d-tisk-a-elektronika': '3d-tisk',
+  'game-dev': 'hry',
+  'webovy-tabor': 'web',
+  'umela-inteligence': 'tech',
+};
+const BARVA: Record<CampProgram, string> = {
+  '3d-tisk': '#8B5CF6',
+  iot: '#06B6D4',
+  tech: '#10B981',
+  blender: '#F59E0B',
+  web: '#3B82F6',
+  hry: '#EC4899',
+  csharp: '#6366F1',
+};
+
+function radekTurnusu(t: TurnusVProdeji, obsazeno: number) {
+  const status: CampStatus = obsazeno >= t.capacity ? 'full' : 'open_with_link';
+  return {
+    title: programName(t.program),
+    description: `Letní příměstský tábor | ${t.priceKc} Kč`,
+    start_date: t.start,
+    end_date: t.end,
+    location: t.venue,
+    capacity: t.capacity,
+    enrolled_count: obsazeno,
+    status,
+    registration_url: `https://weeks.cz/tabory/termin/${t.termId}`,
+    web_source_id: t.termId,
+    program: PROGRAM_TABORA[t.program] ?? null,
+    price: t.priceKc,
+  };
 }
 
 export async function POST(request: Request) {
   try {
-    // Verify auth - get the authorization header
-    const authHeader = request.headers.get('authorization');
-    if (!authHeader) {
+    const token = request.headers.get('authorization')?.replace('Bearer ', '');
+    if (!token) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Fetch camps from weeks.cz API
-    const response = await fetch('https://weeks.cz/api/camps', {
-      signal: AbortSignal.timeout(15000),
-    });
-
-    if (!response.ok) {
-      return NextResponse.json(
-        { error: `Failed to fetch from weeks.cz: ${response.status}` },
-        { status: 502 }
-      );
-    }
-
-    const { camps: webCamps } = (await response.json()) as { camps: WebCamp[] };
-
-    // Use supabase with auth token from the request
-    const token = authHeader.replace('Bearer ', '');
-    const supabase = createClient(supabaseUrl, supabaseServiceKey, {
-      global: { headers: { Authorization: `Bearer ${token}` } },
-    });
-
-    // Get current user
+    const supabase = createServiceClient();
     const { data: { user } } = await supabase.auth.getUser(token);
     if (!user) {
       return NextResponse.json({ error: 'Invalid token' }, { status: 401 });
     }
 
-    // Get existing camps from DB to check for duplicates (match by web_id)
-    const { data: existingCamps } = await supabase
+    const termIds = TURNUSY_V_PRODEJI.map((t) => t.termId);
+
+    // Místo drží každá nezrušená přihláška (i nezaplacená), stejně jako v Registracích.
+    const { data: regs, error: regError } = await supabase
+      .from('registrations')
+      .select('term_id')
+      .in('term_id', termIds)
+      .neq('status', 'cancelled');
+    if (regError) {
+      return NextResponse.json({ error: 'Načtení registrací selhalo' }, { status: 500 });
+    }
+    const obsazenost = new Map<string, number>();
+    for (const r of regs ?? []) {
+      obsazenost.set(r.term_id, (obsazenost.get(r.term_id) ?? 0) + 1);
+    }
+
+    const { data: existujici } = await supabase
       .from('camps')
-      .select('id, title, start_date, end_date, web_source_id, enrolled_count');
-
-    const existingByWebId = new Map(
-      (existingCamps || [])
-        .filter((c: { web_source_id?: string }) => c.web_source_id)
-        .map((c: { web_source_id: string; id: string; enrolled_count: number; title: string }) => [c.web_source_id, c])
-    );
-
-    // Also match by title + start_date for camps created before sync was added
-    const existingByKey = new Map(
-      (existingCamps || []).map((c: { title: string; start_date: string; id: string; enrolled_count: number }) => [
-        `${c.title}::${c.start_date}`,
-        c,
-      ])
-    );
-
-    // Get existing reminder events to avoid duplicates
-    const { data: existingReminders } = await supabase
-      .from('calendar_events')
-      .select('id, description')
-      .eq('event_type', 'reminder')
-      .like('description', 'camp-reminder:%');
-
-    const existingReminderCampIds = new Set(
-      (existingReminders || [])
-        .map((r: { description: string }) => r.description?.replace('camp-reminder:', ''))
-        .filter(Boolean)
-    );
+      .select('id, web_source_id, enrolled_count')
+      .in('web_source_id', termIds);
+    const podleTurnusu = new Map((existujici ?? []).map((c) => [c.web_source_id as string, c]));
 
     let created = 0;
     let updated = 0;
     let skipped = 0;
-    let remindersCreated = 0;
+    const zmenyObsazenosti: { title: string; rozdil: number; obsazeno: number; kapacita: number }[] = [];
 
-    for (const webCamp of webCamps) {
-      const enrolledCount = webCamp.enrolledCount ?? 0;
-      const locationFull = webCamp.locationDetail
-        ? `${webCamp.location}, ${webCamp.locationDetail}`
-        : webCamp.location;
+    for (const t of TURNUSY_V_PRODEJI) {
+      const obsazeno = obsazenost.get(t.termId) ?? 0;
+      const radek = radekTurnusu(t, obsazeno);
+      const stary = podleTurnusu.get(t.termId);
 
-      // Derive status from data: if has registration URL → open_with_link
-      // If capacity full → full, otherwise use API status with fallback mapping
-      let resolvedStatus = webCamp.status;
-      if (enrolledCount >= webCamp.capacity && webCamp.capacity > 0) {
-        resolvedStatus = 'full';
-      } else if (webCamp.registrationUrl) {
-        resolvedStatus = 'open_with_link';
-      } else if (resolvedStatus === 'open' || resolvedStatus === 'open_no_link') {
-        resolvedStatus = 'open_no_link';
-      }
-
-      const campData = {
-        title: webCamp.title,
-        description: `${webCamp.program.toUpperCase()} | ${webCamp.campType === 'weekend' ? 'Víkendový' : 'Jednodenní'} | ${webCamp.price} Kč`,
-        start_date: webCamp.startDate,
-        end_date: webCamp.endDate,
-        location: locationFull,
-        capacity: webCamp.capacity,
-        enrolled_count: enrolledCount,
-        status: resolvedStatus,
-        registration_url: webCamp.registrationUrl,
-        web_source_id: webCamp.id,
-      };
-
-      // Check if already exists
-      const existingCamp = existingByWebId.get(webCamp.id)
-        || existingByKey.get(`${webCamp.title}::${webCamp.startDate}`);
-      const existingId = existingCamp?.id;
-
-      if (existingId) {
-        // Track enrollment change for notifications
-        const oldEnrolled = existingCamp.enrolled_count ?? 0;
-        const enrollmentDiff = enrolledCount - oldEnrolled;
-
-        // Update existing camp with fresh data
-        const { error } = await supabase
-          .from('camps')
-          .update({
-            enrolled_count: enrolledCount,
-            status: resolvedStatus,
-            registration_url: webCamp.registrationUrl,
-            capacity: webCamp.capacity,
-            web_source_id: webCamp.id,
-          })
-          .eq('id', existingId);
-
-        if (!error) {
-          updated++;
-          // Notify admins about enrollment changes
-          if (enrollmentDiff !== 0) {
-            const { data: admins } = await supabase
-              .from('users')
-              .select('id')
-              .in('role', ['admin', 'developer']);
-
-            if (admins && admins.length > 0) {
-              const action = enrollmentDiff > 0 ? 'přihlášení' : 'odhlášení';
-              await supabase.from('notifications').insert(
-                admins.map((admin: { id: string }) => ({
-                  user_id: admin.id,
-                  type: 'camp_enrollment',
-                  title: `${webCamp.title}: ${action}`,
-                  message: `${Math.abs(enrollmentDiff)}× ${action} (${enrolledCount}/${webCamp.capacity})`,
-                  link: '/camps',
-                }))
-              );
-            }
-          }
-        } else skipped++;
-      } else {
-        // Create new camp
-        const { error } = await supabase
-          .from('camps')
-          .insert({
-            ...campData,
-            color: webCamp.program === '3d-tisk' ? '#8B5CF6'
-              : webCamp.program === 'iot' ? '#06B6D4'
-              : '#10B981',
-            created_by: user.id,
-          });
-
-        if (!error) created++;
-        else skipped++;
-      }
-
-      // Create reminder event 14 days before camp for "collecting_interest" camps
-      if (webCamp.status === 'collecting_interest' && !existingReminderCampIds.has(webCamp.id)) {
-        const campStart = new Date(webCamp.startDate);
-        const reminderDate = new Date(campStart);
-        reminderDate.setDate(reminderDate.getDate() - 14);
-
-        // Only create if reminder date is in the future
-        if (reminderDate > new Date()) {
-          const reminderDateStr = reminderDate.toISOString().split('T')[0];
-          const { error: reminderError } = await supabase
-            .from('calendar_events')
-            .insert({
-              title: `Upomenout rodice: ${webCamp.title} (${webCamp.startDate})`,
-              description: `camp-reminder:${webCamp.id}`,
-              event_type: 'reminder',
-              start_date: `${reminderDateStr}T09:00:00`,
-              end_date: `${reminderDateStr}T09:00:00`,
-              all_day: true,
-              color: '#F59E0B',
-              created_by: user.id,
-            });
-
-          if (!reminderError) remindersCreated++;
+      if (stary) {
+        const { error } = await supabase.from('camps').update(radek).eq('id', stary.id);
+        if (error) { skipped++; continue; }
+        updated++;
+        const rozdil = obsazeno - (stary.enrolled_count ?? 0);
+        if (rozdil !== 0) {
+          zmenyObsazenosti.push({ title: radek.title, rozdil, obsazeno, kapacita: t.capacity });
         }
+      } else {
+        const { error } = await supabase.from('camps').insert({
+          ...radek,
+          color: radek.program ? BARVA[radek.program] : '#10B981',
+          created_by: user.id,
+        });
+        if (error) skipped++;
+        else created++;
+      }
+    }
+
+    if (zmenyObsazenosti.length > 0) {
+      const { data: admins } = await supabase
+        .from('users')
+        .select('id')
+        .in('role', ['admin', 'developer']);
+      if (admins && admins.length > 0) {
+        await supabase.from('notifications').insert(
+          zmenyObsazenosti.flatMap((z) => {
+            const akce = z.rozdil > 0 ? 'přihlášení' : 'odhlášení';
+            return admins.map((admin: { id: string }) => ({
+              user_id: admin.id,
+              type: 'camp_enrollment',
+              title: `${z.title}: ${akce}`,
+              message: `${Math.abs(z.rozdil)}× ${akce} (${z.obsazeno}/${z.kapacita})`,
+              link: '/camps',
+            }));
+          })
+        );
       }
     }
 
@@ -216,14 +134,11 @@ export async function POST(request: Request) {
       created,
       updated,
       skipped,
-      remindersCreated,
-      total: webCamps.length,
+      remindersCreated: 0,
+      total: TURNUSY_V_PRODEJI.length,
     });
   } catch (error) {
     console.error('Sync camps error:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
