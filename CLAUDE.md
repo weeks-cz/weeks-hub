@@ -117,6 +117,12 @@ FAKTUROID_USER_AGENT=Weeks Hub (admin@weeks.cz)
 - Import xlsx (`/api/children/import`) má povinný krok náhledu (`mode=preview`) → teprve `mode=commit` zapisuje. Formát a aliasy hlaviček v `src/lib/children/importFormat.ts`, šablona ke stažení na `/api/children/template`. Knihovna `exceljs`, jen server-side.
 - **Pozor:** `child_visits` má částečný a výrazový unique index, takže `ON CONFLICT` je na ně nepoužitelný — duplicity se filtrují v kódu, indexy jsou jen pojistka.
 
+## Admin → Learning (čísla z učebny)
+- Výpočet je v `src/lib/learning/stats.ts` (čisté funkce, testy vedle, `npm test`), stránka jen načítá. Čte databázi weeks-iot přes `createIotAdminClient`.
+- `lesson_start` = otevřená stránka, i robotem. Začátek je `lesson_engaged`, posílá se jen u nepřihlášených. Odkdy se měří, bere hub z první takové události v databázi.
+- Otisk robota potřebuje **všechny typy událostí** návštěvy, proto se dotaz nefiltruje podle typu a stránkuje se (Supabase vrací nejvýš 1 000 řádků).
+- Lekce 1 se pozná podle slugu, ne podle `order` – ten má i první lekce kurzu 2.
+
 ## Export kalendáře (ICS feed)
 - `src/lib/ics.ts` generuje iCalendar ručně, bez závislosti. `/api/calendar/feed/[token]` vrací `text/calendar`.
 - **Autentizace je tajný token v URL** (`users.calendar_feed_token`, migrace 013) — kalendářové klienty neumí nést session. Cesta `/api/calendar/feed` proto **musí zůstat v `publicPaths`** v `src/lib/supabase/middleware.ts`, jinak Google dostane HTML login stránku místo kalendáře.
@@ -135,6 +141,7 @@ FAKTUROID_USER_AGENT=Weeks Hub (admin@weeks.cz)
 npm run dev      # lokální vývoj (http://localhost:3000)
 npm run build    # produkční build (selže bez env vars — OK pro TypeScript check)
 npm run lint     # ESLint kontrola
+npm test         # testy (node:test, soubory *.test.mjs)
 npx tsc --noEmit # TypeScript check (preferovaný způsob ověření před push)
 ```
 
